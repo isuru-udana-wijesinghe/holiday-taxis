@@ -238,19 +238,39 @@ def _text_lines(obj):
         for child in obj:
             yield from _text_lines(child)
 
-def extract_description(pdf_bytes):
+def _invoice_total(lines, hdr):
+    # Old layout: the gross total sits on the same row as the "Invoice" /
+    # "Invoice Total: USD" label, at the right-hand edge. Reading it by
+    # position avoids pdftotext's reordering of the totals block, which made
+    # the net (pre-VAT) value look like the total.
+    label = next((l for l, t in lines
+                  if re.match(r'Invoice(\s+Total)?\b', t) and l.y1 < hdr.y0), None)
+    if label is None:
+        return 0.0
+    row = [l for l, t in lines
+           if re.fullmatch(_MONEY_RE, t) and l.x0 > label.x0
+           and l.y0 < label.y1 - 2 and l.y1 > label.y0 + 2]
+    if not row:
+        return 0.0
+    return float(max(row, key=lambda l: l.x1).get_text().strip().replace(',', ''))
+
+def extract_layout_fields(pdf_bytes):
+    """Fields that need on-page positions: 'description' and, for old
+    invoices, 'invoice_total'."""
     # The description cell shares text lines with neighbouring columns (From/To
     # dates, Units) and wraps unpredictably, so plain text extraction mangles
     # it. Instead, keep only the characters that sit inside the Description
     # column, between its header row and the "Total..." block below.
     from pdfminer.high_level import extract_pages
     from pdfminer.layout import LTChar
+    out = {'description': '', 'invoice_total': 0.0}
     try:
         for page in extract_pages(io.BytesIO(pdf_bytes)):
             lines = [(l, l.get_text().strip()) for l in _text_lines(page)]
             hdr = next((l for l, t in lines if t.startswith('Description')), None)
             if hdr is None:
                 continue
+            out['invoice_total'] = _invoice_total(lines, hdr)
             same_row = lambda l: abs(l.y0 - hdr.y0) < 3
             right_hdr = next((l for l, t in lines
                               if re.match(r'(Units|Quantity)\b', t) and same_row(l)), None)
@@ -279,10 +299,11 @@ def extract_description(pdf_bytes):
                 s = re.sub(r'\s+', ' ', ''.join(chars)).strip()
                 if s:
                     rows.append((-l.y1, l.x0, s))
-            return ' '.join(s for _, _, s in sorted(rows))
+            out['description'] = ' '.join(s for _, _, s in sorted(rows))
+            return out
     except Exception:
         pass
-    return ''
+    return out
 
 _MONTHS = {m: i for i, m in enumerate(
     ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
@@ -371,9 +392,12 @@ def parse_new_invoice(text):
 
 def parse_invoice(text, filename, pdf_bytes=None):
     legacy = parse_legacy_invoice(text, filename)
-    legacy['description'] = extract_description(pdf_bytes) if pdf_bytes else ''
+    layout = extract_layout_fields(pdf_bytes) if pdf_bytes else {}
+    legacy['description'] = layout.get('description', '')
     if not is_new_format(text):
         # Old layout: Transfer On = "From Date", Invoice Date = "Date".
+        if layout.get('invoice_total'):
+            legacy['amount'] = layout['invoice_total']
         return legacy
     rec = parse_new_invoice(text)
     # New layout: Transfer On is the service date written in the description

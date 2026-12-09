@@ -17,16 +17,22 @@ A Streamlit web app that extracts data from Holiday Taxis PDF invoices (in a ZIP
 | Tour No | Tour Number | Tour No |
 | Invoice No | Invoice No | Tax Invoice No. |
 | Invoice Date | Date | Date of Invoice |
-| Transfer On | From Date | Date in the description (e.g. "… ON 21ST NOV 2026" → `21/11/2026`); falls back to Date of Supply |
+| Transfer On | From Date | Date in the description (e.g. "… ON 21ST NOV 2026" → `21/11/2026`); **blank** if the description has no date |
 | Description | Description | Description of Goods or Services |
-| Doc. Type | `TaxInvoice` | `TaxInvoice` |
-| Guest / Group Name | Guest/Group Name | Guest/Group Name |
+| Guest / Group Name | Guest/Group Name | Guest/Group Name (including names that wrap onto a second line) |
 | Agent Ref | Agent Ref | Agent Reference |
 | Amount | Invoice Total (incl. VAT) | Total Amount including VAT |
 | Curr. | `USD` | `USD` |
 | Source File | PDF file name | PDF file name |
 
-A **TOTAL** row at the bottom sums the Amount column. Dates are `dd/mm/yyyy`.
+A **TOTAL** row at the bottom sums the Amount column.
+
+Notes on new-invoice dates:
+- Transfer On is always `dd/mm/yyyy`. When the description gives a day and
+  month but no year ("ON 10TH NOV"), the year is taken from the invoice date.
+- New invoices print dates month-first, so a numeric date in the description
+  ("ON 11/05/2026") is read as 5 Nov 2026, and Invoice Date is shown exactly
+  as printed on the invoice (`mm/dd/yyyy`).
 
 ## Files
 ```
@@ -37,7 +43,7 @@ requirements.txt  ← Python dependencies
 PDF text extraction uses `pdftotext` (poppler) when that binary is available,
 and falls back to the pure-Python `pdfminer.six` otherwise — so no system
 packages are needed to deploy. Fields whose position on the page matters
-(Description, old-invoice Amount and Guest Name) are always read with
+(Description, old-invoice Amount, Guest Name) are always read with
 `pdfminer.six` layout analysis, so both setups produce the same Excel.
 
 ## Deploy to Streamlit Community Cloud (Free)

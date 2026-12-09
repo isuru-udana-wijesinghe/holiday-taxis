@@ -271,6 +271,20 @@ def _guest_name(lines):
     label = next((l for l, t in lines if re.sub(r'\s', '', t).startswith('Guest/Group')), None)
     if label is None:
         return ''
+    if re.sub(r'\s', '', label.get_text()) == 'Guest/GroupName':
+        # New layout: ": Herr Sivabalan Balasubramaniam" on the label's row,
+        # long names wrap onto indented lines below it ("Pecnik"), above the
+        # next label ("Agent Code").
+        first = next((l for l, t in lines if t.startswith(':') and l.x0 > label.x1
+                      and abs(l.y0 - label.y0) < 3), None)
+        if first is None:
+            return ''
+        below = [l.y1 for l, t in lines if abs(l.x0 - label.x0) < 3 and l.y1 < label.y0]
+        stop = max(below) if below else first.y0 - 30
+        parts = [first.get_text().strip()[1:]] + [
+            t for l, t in sorted(lines, key=lambda lt: -lt[0].y1)
+            if l.x0 > first.x0 and stop < l.y0 and l.y1 < first.y0 + 1]
+        return re.sub(r'\s+', ' ', ' '.join(parts)).strip().rstrip(' /')
     name_lbl = next((l for l, t in lines if re.sub(r'\s', '', t) == 'Name'
                      and abs(l.x0 - label.x0) < 3 and 0 < label.y0 - l.y0 < 20), None)
     mid = (label.y1 + (name_lbl.y0 if name_lbl else label.y0)) / 2
@@ -337,15 +351,29 @@ _MONTHS = {m: i for i, m in enumerate(
     ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
      'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'], 1)}
 
-def date_from_description(desc):
-    # "... ON 21ST NOV 2026", "TRANSFER ON 23RD NOV 2026 BY CAR ..." -> dd/mm/yyyy
-    m = re.search(r'\b(\d{1,2})\s*(?:ST|ND|RD|TH)?\s+([A-Z]{3})[A-Z]*\.?,?\s+(\d{4})\b',
+def date_from_description(desc, invoice_date=''):
+    """Service date written in a new-format description, as dd/mm/yyyy, or ''
+    when the description has no usable date.
+
+    "... ON 21ST NOV 2026" / "TRANSFER ON 23RD NOV 2026 BY CAR" -> 21/11/2026.
+    "ON 12TH NOV" (no year) takes the year from invoice_date (mm/dd/yyyy on
+    new invoices), stepping back a year for e.g. a Dec transfer invoiced in Jan.
+    Numeric dates ("ON 11/05/2026") follow the new invoices' month-first
+    convention.
+    """
+    m = re.search(r'\b(\d{1,2})\s*(?:ST|ND|RD|TH)?\s+([A-Z]{3})[A-Z]*\.?,?(?:\s+(\d{4}))?\b',
                   desc, re.I)
     if m and m.group(2).upper() in _MONTHS:
-        return f"{int(m.group(1)):02d}/{_MONTHS[m.group(2).upper()]:02d}/{m.group(3)}"
+        day, month, year = int(m.group(1)), _MONTHS[m.group(2).upper()], m.group(3)
+        if not year:
+            inv = re.fullmatch(r'(\d{2})/\d{2}/(\d{4})', invoice_date or '')
+            if not inv:
+                return ''
+            year = int(inv.group(2)) - (1 if month - int(inv.group(1)) > 6 else 0)
+        return f"{day:02d}/{month:02d}/{year}"
     m = re.search(r'\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b', desc)
     if m:
-        return f"{int(m.group(1)):02d}/{int(m.group(2)):02d}/{m.group(3)}"
+        return f"{int(m.group(2)):02d}/{int(m.group(1)):02d}/{m.group(3)}"
     return ''
 
 def is_spaced(s):
@@ -382,7 +410,6 @@ def parse_new_invoice(text):
     inv_no = _first([r'\b([A-Z0-9]+_JWTI_\d+)\b',
                      r'Tax\s+Invoice\s+No\.?\s*:\s*(\S+)'], text)
     date = _first([r'Date\s+of\s+Invoice\s*:\s*(' + _DATE_RE + ')'], text)
-    transfer_on = _first([r'Date\s+of\s+Supply\s*:\s*(' + _DATE_RE + ')'], text)
 
     tour_no = _first([r'\b(JWZTP\d+)\b'], text)
     if not tour_no:
@@ -394,8 +421,10 @@ def parse_new_invoice(text):
     if guest_name and is_spaced(guest_name):
         guest_name = collapse_spaced(guest_name)
 
+    # pdfminer may separate the ":" from its value ("JWDILH014\n\nINTEC-297..."),
+    # so the colon is optional in the fallback; the hyphen keeps it specific.
     agent_ref = _first([r'Agent\s+Reference\s*:[ \t]*([A-Z0-9][\w\-/]*)',
-                        r'JWDILH\w*\s*:\s*([A-Z0-9][\w\-/]*)'], text)
+                        r'JWDILH\w*\s*:?\s*([A-Z0-9]+-[\w\-/]+)'], text)
 
     # The totals block lists: value of supply, VAT, total incl. VAT. Find the
     # first three amounts after it that add up, so layout order can't fool us.
@@ -415,7 +444,7 @@ def parse_new_invoice(text):
     return {
         'inv_no': inv_no, 'date': date, 'tour_no': tour_no,
         'agent_ref': agent_ref, 'guest_name': guest_name,
-        'transfer_on': transfer_on or date, 'amount': amount,
+        'amount': amount,
     }
 
 def parse_invoice(text, filename, pdf_bytes=None):
@@ -430,16 +459,16 @@ def parse_invoice(text, filename, pdf_bytes=None):
             legacy['guest_name'] = layout['guest_name']
         return legacy
     rec = parse_new_invoice(text)
-    # New layout: Transfer On is the service date written in the description
-    # (e.g. "... ON 21ST NOV 2026"); fall back to Date of Supply if absent.
-    # Invoice Date = "Date of Invoice".
-    desc_date = date_from_description(legacy['description'])
-    if desc_date:
-        rec['transfer_on'] = desc_date
     # Any field the new parser couldn't find falls back to the legacy guess.
     for k, v in rec.items():
         if v:
             legacy[k] = v
+    # New layout: Invoice Date = "Date of Invoice"; Transfer On is only the
+    # service date written in the description (e.g. "... ON 21ST NOV 2026"),
+    # left blank when the description has none.
+    legacy['transfer_on'] = date_from_description(legacy['description'], rec['date'])
+    if layout.get('guest_name'):
+        legacy['guest_name'] = layout['guest_name']
     return legacy
 
 def parse_legacy_invoice(text, filename):
@@ -502,8 +531,7 @@ def parse_legacy_invoice(text, filename):
         'inv_no': inv_no, 'date': date, 'tour_no': tour_no,
         'agent_ref': agent_ref, 'guest_name': guest_name,
         'transfer_on': transfer_on, 'amount': amount,
-        'currency': 'USD', 'doc_type': 'TaxInvoice',
-        'filename': filename,
+        'currency': 'USD', 'filename': filename,
     }
 
 def build_excel(results, month_label=""):
@@ -519,9 +547,9 @@ def build_excel(results, month_label=""):
 
     title = f"Holiday Taxis – Invoices{' · ' + month_label if month_label else ''}"
     headers = ['#', 'Tour No', 'Invoice No', 'Invoice Date', 'Transfer On',
-               'Description', 'Doc. Type', 'Guest / Group Name', 'Agent Ref',
+               'Description', 'Guest / Group Name', 'Agent Ref',
                'Amount', 'Curr.', 'Source File']
-    widths = [5, 15, 20, 13, 13, 45, 12, 32, 20, 12, 8, 30]
+    widths = [5, 15, 20, 13, 13, 45, 32, 20, 12, 8, 30]
     ncols = len(headers)
     amt_col = headers.index('Amount') + 1
     amt_letter = get_column_letter(amt_col)
@@ -546,7 +574,7 @@ def build_excel(results, month_label=""):
         row = i + 2
         vals = [i, rec['tour_no'], rec['inv_no'], rec['date'],
                 rec['transfer_on'], rec.get('description', ''),
-                rec['doc_type'], rec['guest_name'], rec['agent_ref'],
+                rec['guest_name'], rec['agent_ref'],
                 rec['amount'], rec['currency'], rec['filename']]
         for col, val in enumerate(vals, 1):
             cell = ws.cell(row=row, column=col, value=val)

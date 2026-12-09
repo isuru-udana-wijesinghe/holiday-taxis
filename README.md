@@ -28,13 +28,25 @@ A Streamlit web app that extracts data from Holiday Taxis PDF invoices (in a ZIP
 
 ### Yellow rows
 
-A row is highlighted in yellow, and listed on the app page, when:
-- any field is missing (e.g. a "Tax Invoice (Open)" with no invoice number, or
-  a new invoice whose description has no date, so Transfer On is blank);
-- the Amount is 0;
-- the same Invoice No appears in more than one PDF in the upload;
-- Transfer On is after the Invoice Date, or more than 60 days before it
-  (usually a typo on the invoice, e.g. the wrong month or year).
+The whole row is filled yellow when the invoice needs checking, and the
+**Issues** column says why. A row can have several issues, separated by `;`.
+
+| Check | Issues text |
+|---|---|
+| A field is blank (Tour No, Invoice No, Invoice Date, Transfer On, Description, Guest Name, Agent Ref), e.g. a "Tax Invoice (Open)" with no invoice number, or a new invoice whose description has no date | `Missing Transfer On`, `Missing Invoice No`, … |
+| The amount is 0 | `Amount is 0` |
+| The same Invoice No appears in more than one PDF in the upload | `Duplicate Invoice No (also in NOV 262.pdf)` |
+| Transfer On is after the Invoice Date | `Transfer On is after Invoice Date` |
+| Transfer On is more than 60 days before the Invoice Date (usually a wrong month or year on the invoice) | `Transfer On is 151 days before Invoice Date` |
+
+Rows with no issues keep the normal alternating blue/white shading.
+
+On the app page:
+- each invoice in the progress log shows ✓, or ⚠ if it has an issue;
+- **Complete** counts the invoices with no issues;
+- a yellow box lists every flagged invoice with its reasons. Clicking
+  **Download Excel File** reloads the page and clears this list, but the
+  same reasons are in the Excel's Issues column.
 
 A **TOTAL** row at the bottom sums the Amount column. All dates are
 `dd/mm/yyyy`.

@@ -230,6 +230,75 @@ def extract_text(pdf_bytes):
     from pdfminer.high_level import extract_text as pdfminer_extract_text
     return pdfminer_extract_text(io.BytesIO(pdf_bytes))
 
+def _text_lines(obj):
+    from pdfminer.layout import LTTextLine
+    if isinstance(obj, LTTextLine):
+        yield obj
+    elif hasattr(obj, '__iter__'):
+        for child in obj:
+            yield from _text_lines(child)
+
+def extract_description(pdf_bytes):
+    # The description cell shares text lines with neighbouring columns (From/To
+    # dates, Units) and wraps unpredictably, so plain text extraction mangles
+    # it. Instead, keep only the characters that sit inside the Description
+    # column, between its header row and the "Total..." block below.
+    from pdfminer.high_level import extract_pages
+    from pdfminer.layout import LTChar
+    try:
+        for page in extract_pages(io.BytesIO(pdf_bytes)):
+            lines = [(l, l.get_text().strip()) for l in _text_lines(page)]
+            hdr = next((l for l, t in lines if t.startswith('Description')), None)
+            if hdr is None:
+                continue
+            same_row = lambda l: abs(l.y0 - hdr.y0) < 3
+            right_hdr = next((l for l, t in lines
+                              if re.match(r'(Units|Quantity)\b', t) and same_row(l)), None)
+            right = right_hdr.x0 - 1 if right_hdr else hdr.x1 + 100
+            if 'Goods' in hdr.get_text():
+                # New layout: text starts left of its centred header, right
+                # after the "Reference" column.
+                ref_hdr = next((l for l, t in lines
+                                if t == 'Reference' and same_row(l)), None)
+                left = ref_hdr.x1 + 1 if ref_hdr else hdr.x0 - 60
+            else:
+                left = hdr.x0 - 2
+            totals = [l.y1 for l, t in lines if t.startswith('Total') and l.y1 < hdr.y0]
+            bottom = max(totals) if totals else 0
+
+            rows = []
+            for l, _ in lines:
+                if not (bottom < l.y0 < hdr.y0 - 1):
+                    continue
+                chars, keep = [], False
+                for ch in l:
+                    if isinstance(ch, LTChar):
+                        keep = ch.x0 >= left and ch.x1 <= right
+                    if keep:
+                        chars.append(ch.get_text())
+                s = re.sub(r'\s+', ' ', ''.join(chars)).strip()
+                if s:
+                    rows.append((-l.y1, l.x0, s))
+            return ' '.join(s for _, _, s in sorted(rows))
+    except Exception:
+        pass
+    return ''
+
+_MONTHS = {m: i for i, m in enumerate(
+    ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
+     'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'], 1)}
+
+def date_from_description(desc):
+    # "... ON 21ST NOV 2026", "TRANSFER ON 23RD NOV 2026 BY CAR ..." -> dd/mm/yyyy
+    m = re.search(r'\b(\d{1,2})\s*(?:ST|ND|RD|TH)?\s+([A-Z]{3})[A-Z]*\.?,?\s+(\d{4})\b',
+                  desc, re.I)
+    if m and m.group(2).upper() in _MONTHS:
+        return f"{int(m.group(1)):02d}/{_MONTHS[m.group(2).upper()]:02d}/{m.group(3)}"
+    m = re.search(r'\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b', desc)
+    if m:
+        return f"{int(m.group(1)):02d}/{int(m.group(2)):02d}/{m.group(3)}"
+    return ''
+
 def is_spaced(s):
     tokens = s.split()
     return len(tokens) >= 3 and sum(1 for t in tokens if len(t) <= 2) / len(tokens) > 0.5
@@ -300,11 +369,19 @@ def parse_new_invoice(text):
         'transfer_on': transfer_on or date, 'amount': amount,
     }
 
-def parse_invoice(text, filename):
+def parse_invoice(text, filename, pdf_bytes=None):
     legacy = parse_legacy_invoice(text, filename)
+    legacy['description'] = extract_description(pdf_bytes) if pdf_bytes else ''
     if not is_new_format(text):
+        # Old layout: Transfer On = "From Date", Invoice Date = "Date".
         return legacy
     rec = parse_new_invoice(text)
+    # New layout: Transfer On is the service date written in the description
+    # (e.g. "... ON 21ST NOV 2026"); fall back to Date of Supply if absent.
+    # Invoice Date = "Date of Invoice".
+    desc_date = date_from_description(legacy['description'])
+    if desc_date:
+        rec['transfer_on'] = desc_date
     # Any field the new parser couldn't find falls back to the legacy guess.
     for k, v in rec.items():
         if v:
@@ -313,7 +390,10 @@ def parse_invoice(text, filename):
 
 def parse_legacy_invoice(text, filename):
     lines = text.split('\n')
-    vals = [line.strip()[2:].strip() for line in lines if line.strip().startswith(': ')]
+    # pdftotext may put several values on one line (": I/65772/46981 : 05/08/2026"),
+    # so split them apart.
+    vals = [v.strip() for line in lines if line.strip().startswith(': ')
+            for v in re.split(r'\s+:\s+', line.strip()[2:]) if v.strip()]
 
     # pdfminer keeps "Label : value" on a single line where pdftotext splits it.
     # Append those after the primary candidates so they only fill fields that
@@ -384,7 +464,15 @@ def build_excel(results, month_label=""):
     bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
 
     title = f"Holiday Taxis – Invoices{' · ' + month_label if month_label else ''}"
-    ws.merge_cells('A1:J1')
+    headers = ['#', 'Tour No', 'Invoice No', 'Invoice Date', 'Transfer On',
+               'Description', 'Doc. Type', 'Guest / Group Name', 'Agent Ref',
+               'Amount', 'Curr.', 'Source File']
+    widths = [5, 15, 20, 13, 13, 45, 12, 32, 20, 12, 8, 30]
+    ncols = len(headers)
+    amt_col = headers.index('Amount') + 1
+    amt_letter = get_column_letter(amt_col)
+
+    ws.merge_cells(f'A1:{get_column_letter(ncols)}1')
     c = ws['A1']
     c.value = title
     c.font = Font(bold=True, size=13, color='FFFFFF', name='Calibri')
@@ -392,8 +480,6 @@ def build_excel(results, month_label=""):
     c.alignment = Alignment(horizontal='center', vertical='center')
     ws.row_dimensions[1].height = 28
 
-    headers = ['#', 'Tour No', 'Invoice No', 'Transfer On', 'Doc. Type',
-               'Guest / Group Name', 'Agent Ref', 'Amount', 'Curr.', 'Source File']
     for col, h in enumerate(headers, 1):
         cell = ws.cell(row=2, column=col, value=h)
         cell.font = Font(bold=True, color='FFFFFF', name='Calibri', size=10)
@@ -404,7 +490,8 @@ def build_excel(results, month_label=""):
 
     for i, rec in enumerate(results, 1):
         row = i + 2
-        vals = [i, rec['tour_no'], rec['inv_no'], rec['transfer_on'],
+        vals = [i, rec['tour_no'], rec['inv_no'], rec['date'],
+                rec['transfer_on'], rec.get('description', ''),
                 rec['doc_type'], rec['guest_name'], rec['agent_ref'],
                 rec['amount'], rec['currency'], rec['filename']]
         for col, val in enumerate(vals, 1):
@@ -413,24 +500,24 @@ def build_excel(results, month_label=""):
             cell.border = bdr
             if i % 2 == 0: cell.fill = alt_fill
             if col == 1: cell.alignment = Alignment(horizontal='center')
-            elif col == 8:
+            elif col == amt_col:
                 cell.alignment = Alignment(horizontal='right')
                 cell.number_format = '#,##0.00'
             else: cell.alignment = Alignment(horizontal='left')
 
     tr = len(results) + 3
-    for col in range(1, 11):
+    for col in range(1, ncols + 1):
         c2 = ws.cell(row=tr, column=col)
         c2.fill = tot_fill; c2.border = bdr
         c2.font = Font(bold=True, name='Calibri', size=10)
-    ws.cell(row=tr, column=7).value = 'TOTAL'
-    ws.cell(row=tr, column=7).alignment = Alignment(horizontal='right')
-    ws.cell(row=tr, column=8).value = f'=SUM(H3:H{tr-1})'
-    ws.cell(row=tr, column=8).number_format = '#,##0.00'
-    ws.cell(row=tr, column=8).alignment = Alignment(horizontal='right')
-    ws.cell(row=tr, column=9).value = 'USD'
+    ws.cell(row=tr, column=amt_col - 1).value = 'TOTAL'
+    ws.cell(row=tr, column=amt_col - 1).alignment = Alignment(horizontal='right')
+    ws.cell(row=tr, column=amt_col).value = f'=SUM({amt_letter}3:{amt_letter}{tr-1})'
+    ws.cell(row=tr, column=amt_col).number_format = '#,##0.00'
+    ws.cell(row=tr, column=amt_col).alignment = Alignment(horizontal='right')
+    ws.cell(row=tr, column=amt_col + 1).value = 'USD'
 
-    for i, w in enumerate([5, 15, 20, 14, 12, 32, 20, 12, 8, 30], 1):
+    for i, w in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
     ws.freeze_panes = 'A3'
 
@@ -488,7 +575,7 @@ if uploaded:
                 for idx, name in enumerate(pdf_names):
                     pdf_bytes = zf.read(name)
                     text = extract_text(pdf_bytes)
-                    rec = parse_invoice(text, os.path.basename(name))
+                    rec = parse_invoice(text, os.path.basename(name), pdf_bytes)
                     results.append(rec)
 
                     status = "✓"

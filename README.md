@@ -4,9 +4,29 @@ A Streamlit web app that extracts data from Holiday Taxis PDF invoices (in a ZIP
 
 ## Features
 - Upload a ZIP of PDF invoices
-- Extracts: Tour No, Invoice No, Transfer Date, Guest Name, Agent Ref, Amount
+- Supports both the legacy invoice layout and the new VAT tax invoice layout
 - Handles spaced-out PDF text rendering automatically
 - Downloads a formatted, colour-coded Excel file with totals
+- Flags invoices with missing data (e.g. "Tax Invoice (Open)" with no invoice number)
+
+## Excel Columns
+
+| Column | Old invoices (`I/…` numbers) | New VAT invoices (`…_JWTI_…` numbers) |
+|---|---|---|
+| # | Row number | Row number |
+| Tour No | Tour Number | Tour No |
+| Invoice No | Invoice No | Tax Invoice No. |
+| Invoice Date | Date | Date of Invoice |
+| Transfer On | From Date | Date in the description (e.g. "… ON 21ST NOV 2026" → `21/11/2026`); falls back to Date of Supply |
+| Description | Description | Description of Goods or Services |
+| Doc. Type | `TaxInvoice` | `TaxInvoice` |
+| Guest / Group Name | Guest/Group Name | Guest/Group Name |
+| Agent Ref | Agent Ref | Agent Reference |
+| Amount | Invoice Total (incl. VAT) | Total Amount including VAT |
+| Curr. | `USD` | `USD` |
+| Source File | PDF file name | PDF file name |
+
+A **TOTAL** row at the bottom sums the Amount column. Dates are `dd/mm/yyyy`.
 
 ## Files
 ```
@@ -16,7 +36,9 @@ requirements.txt  ← Python dependencies
 
 PDF text extraction uses `pdftotext` (poppler) when that binary is available,
 and falls back to the pure-Python `pdfminer.six` otherwise — so no system
-packages are needed to deploy.
+packages are needed to deploy. Fields whose position on the page matters
+(Description, old-invoice Amount and Guest Name) are always read with
+`pdfminer.six` layout analysis, so both setups produce the same Excel.
 
 ## Deploy to Streamlit Community Cloud (Free)
 

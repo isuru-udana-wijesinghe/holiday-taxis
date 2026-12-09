@@ -16,7 +16,7 @@ A Streamlit web app that extracts data from Holiday Taxis PDF invoices (in a ZIP
 | # | Row number | Row number |
 | Tour No | Tour Number | Tour No |
 | Invoice No | Invoice No | Tax Invoice No. |
-| Invoice Date | Date | Date of Invoice |
+| Invoice Date | Date | Date of Invoice (converted from the invoice's month-first `mm/dd/yyyy`) |
 | Transfer On | From Date | Date in the description (e.g. "… ON 21ST NOV 2026" → `21/11/2026`); **blank** if the description has no date |
 | Description | Description | Description of Goods or Services |
 | Guest / Group Name | Guest/Group Name | Guest/Group Name (including names that wrap onto a second line) |
@@ -25,14 +25,15 @@ A Streamlit web app that extracts data from Holiday Taxis PDF invoices (in a ZIP
 | Curr. | `USD` | `USD` |
 | Source File | PDF file name | PDF file name |
 
-A **TOTAL** row at the bottom sums the Amount column.
+A **TOTAL** row at the bottom sums the Amount column. All dates are
+`dd/mm/yyyy`.
 
 Notes on new-invoice dates:
-- Transfer On is always `dd/mm/yyyy`. When the description gives a day and
-  month but no year ("ON 10TH NOV"), the year is taken from the invoice date.
-- New invoices print dates month-first, so a numeric date in the description
-  ("ON 11/05/2026") is read as 5 Nov 2026, and Invoice Date is shown exactly
-  as printed on the invoice (`mm/dd/yyyy`).
+- New invoices print dates month-first, so "Date of Invoice" `11/27/2026`
+  becomes `27/11/2026`, and a numeric date in the description
+  ("ON 11/05/2026") is read as 5 Nov 2026.
+- When the description gives a day and month but no year ("ON 10TH NOV"),
+  Transfer On takes the year from the invoice date.
 
 ## Files
 ```

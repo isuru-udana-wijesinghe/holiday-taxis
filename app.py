@@ -467,6 +467,11 @@ def parse_invoice(text, filename, pdf_bytes=None):
     # service date written in the description (e.g. "... ON 21ST NOV 2026"),
     # left blank when the description has none.
     legacy['transfer_on'] = date_from_description(legacy['description'], rec['date'])
+    # New invoices print "Date of Invoice" month-first (11/27/2026); show it
+    # day-first like the old invoices and Transfer On.
+    dm = re.fullmatch(r'(\d{2})/(\d{2})/(\d{4})', rec['date'] or '')
+    if dm:
+        legacy['date'] = f"{dm.group(2)}/{dm.group(1)}/{dm.group(3)}"
     if layout.get('guest_name'):
         legacy['guest_name'] = layout['guest_name']
     return legacy

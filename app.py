@@ -254,16 +254,43 @@ def _invoice_total(lines, hdr):
         return 0.0
     return float(max(row, key=lambda l: l.x1).get_text().strip().replace(',', ''))
 
+def _despace(s):
+    # Old invoices draw the name letter by letter: pdfminer yields
+    # "M r s   h e i d i   g a l l a g h e r" (1 space inside a word, 3+
+    # between words). Rebuild words from that spacing instead of guessing
+    # word breaks from capital letters, which fails for all-caps/lowercase.
+    s = s.strip()
+    if is_spaced(s):
+        s = ' '.join(w.replace(' ', '') for w in re.split(r'\s{2,}', s))
+    s = re.sub(r'\s+', ' ', s)
+    return re.sub(r'(?<=\w)- (?=\w)', '-', s)   # "Adina- Cristina" -> "Adina-Cristina"
+
+def _guest_name(lines):
+    # Old layout: label "Guest/Group" with "Name" underneath on the left; the
+    # value (": ...") sits to the right, vertically between the two.
+    label = next((l for l, t in lines if re.sub(r'\s', '', t).startswith('Guest/Group')), None)
+    if label is None:
+        return ''
+    name_lbl = next((l for l, t in lines if re.sub(r'\s', '', t) == 'Name'
+                     and abs(l.x0 - label.x0) < 3 and 0 < label.y0 - l.y0 < 20), None)
+    mid = (label.y1 + (name_lbl.y0 if name_lbl else label.y0)) / 2
+    values = [l for l, t in lines if t.startswith(':') and l.x0 > label.x1
+              and abs((l.y0 + l.y1) / 2 - mid) < 10]
+    if not values:
+        return ''
+    best = min(values, key=lambda l: abs((l.y0 + l.y1) / 2 - mid))
+    return _despace(best.get_text().strip()[1:])
+
 def extract_layout_fields(pdf_bytes):
     """Fields that need on-page positions: 'description' and, for old
-    invoices, 'invoice_total'."""
+    invoices, 'invoice_total' and 'guest_name'."""
     # The description cell shares text lines with neighbouring columns (From/To
     # dates, Units) and wraps unpredictably, so plain text extraction mangles
     # it. Instead, keep only the characters that sit inside the Description
     # column, between its header row and the "Total..." block below.
     from pdfminer.high_level import extract_pages
     from pdfminer.layout import LTChar
-    out = {'description': '', 'invoice_total': 0.0}
+    out = {'description': '', 'invoice_total': 0.0, 'guest_name': ''}
     try:
         for page in extract_pages(io.BytesIO(pdf_bytes)):
             lines = [(l, l.get_text().strip()) for l in _text_lines(page)]
@@ -271,6 +298,7 @@ def extract_layout_fields(pdf_bytes):
             if hdr is None:
                 continue
             out['invoice_total'] = _invoice_total(lines, hdr)
+            out['guest_name'] = _guest_name(lines)
             same_row = lambda l: abs(l.y0 - hdr.y0) < 3
             right_hdr = next((l for l, t in lines
                               if re.match(r'(Units|Quantity)\b', t) and same_row(l)), None)
@@ -398,6 +426,8 @@ def parse_invoice(text, filename, pdf_bytes=None):
         # Old layout: Transfer On = "From Date", Invoice Date = "Date".
         if layout.get('invoice_total'):
             legacy['amount'] = layout['invoice_total']
+        if layout.get('guest_name'):
+            legacy['guest_name'] = layout['guest_name']
         return legacy
     rec = parse_new_invoice(text)
     # New layout: Transfer On is the service date written in the description
@@ -417,7 +447,7 @@ def parse_legacy_invoice(text, filename):
     # pdftotext may put several values on one line (": I/65772/46981 : 05/08/2026"),
     # so split them apart.
     vals = [v.strip() for line in lines if line.strip().startswith(': ')
-            for v in re.split(r'\s+:\s+', line.strip()[2:]) if v.strip()]
+            for v in re.split(r'(?:^|\s+):\s+', line.strip()[2:]) if v.strip()]
 
     # pdfminer keeps "Label : value" on a single line where pdftotext splits it.
     # Append those after the primary candidates so they only fill fields that

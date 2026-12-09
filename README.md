@@ -7,7 +7,7 @@ A Streamlit web app that extracts data from Holiday Taxis PDF invoices (in a ZIP
 - Supports both the legacy invoice layout and the new VAT tax invoice layout
 - Handles spaced-out PDF text rendering automatically
 - Downloads a formatted, colour-coded Excel file with totals
-- Flags invoices with missing data (e.g. "Tax Invoice (Open)" with no invoice number)
+- Highlights rows that need review in yellow, with the reason in an **Issues** column
 
 ## Excel Columns
 
@@ -24,6 +24,17 @@ A Streamlit web app that extracts data from Holiday Taxis PDF invoices (in a ZIP
 | Amount | Invoice Total (incl. VAT) | Total Amount including VAT |
 | Curr. | `USD` | `USD` |
 | Source File | PDF file name | PDF file name |
+| Issues | Why the row is highlighted (blank if none) | Why the row is highlighted (blank if none) |
+
+### Yellow rows
+
+A row is highlighted in yellow, and listed on the app page, when:
+- any field is missing (e.g. a "Tax Invoice (Open)" with no invoice number, or
+  a new invoice whose description has no date, so Transfer On is blank);
+- the Amount is 0;
+- the same Invoice No appears in more than one PDF in the upload;
+- Transfer On is after the Invoice Date, or more than 60 days before it
+  (usually a typo on the invoice, e.g. the wrong month or year).
 
 A **TOTAL** row at the bottom sums the Amount column. All dates are
 `dd/mm/yyyy`.

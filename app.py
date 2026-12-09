@@ -539,7 +539,47 @@ def parse_legacy_invoice(text, filename):
         'currency': 'USD', 'filename': filename,
     }
 
+_REQUIRED = [('tour_no', 'Tour No'), ('inv_no', 'Invoice No'),
+             ('date', 'Invoice Date'), ('transfer_on', 'Transfer On'),
+             ('description', 'Description'), ('guest_name', 'Guest Name'),
+             ('agent_ref', 'Agent Ref')]
+_MAX_TRANSFER_GAP_DAYS = 60   # sample invoices are billed 0-35 days after the transfer
+
+def record_issues(rec):
+    """Problems visible from a single invoice."""
+    from datetime import datetime
+    issues = [f"Missing {label}" for key, label in _REQUIRED if not rec.get(key)]
+    if not rec.get('amount'):
+        issues.append("Amount is 0")
+    try:
+        inv = datetime.strptime(rec['date'], '%d/%m/%Y')
+        tr = datetime.strptime(rec['transfer_on'], '%d/%m/%Y')
+    except (KeyError, TypeError, ValueError):
+        return issues
+    gap = (inv - tr).days
+    if gap < 0:
+        issues.append("Transfer On is after Invoice Date")
+    elif gap > _MAX_TRANSFER_GAP_DAYS:
+        issues.append(f"Transfer On is {gap} days before Invoice Date")
+    return issues
+
+def add_issues(results):
+    """Set rec['issues'] on every record, including duplicates across the batch."""
+    from collections import defaultdict
+    by_inv = defaultdict(list)
+    for rec in results:
+        if rec.get('inv_no'):
+            by_inv[rec['inv_no']].append(rec['filename'])
+    for rec in results:
+        rec['issues'] = record_issues(rec)
+        others = [f for f in by_inv.get(rec.get('inv_no'), []) if f != rec['filename']]
+        if others:
+            rec['issues'].append(f"Duplicate Invoice No (also in {', '.join(others)})")
+    return results
+
 def build_excel(results, month_label=""):
+    if any('issues' not in r for r in results):
+        add_issues(results)
     wb = Workbook()
     ws = wb.active
     ws.title = "Invoices"
@@ -547,14 +587,15 @@ def build_excel(results, month_label=""):
     hdr_fill = PatternFill("solid", start_color="1F4E79", end_color="1F4E79")
     alt_fill = PatternFill("solid", start_color="EBF3FB", end_color="EBF3FB")
     tot_fill = PatternFill("solid", start_color="BDD7EE", end_color="BDD7EE")
+    issue_fill = PatternFill("solid", start_color="FFFF00", end_color="FFFF00")
     thin = Side(style='thin', color="9DC3E6")
     bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
 
     title = f"Holiday Taxis – Invoices{' · ' + month_label if month_label else ''}"
     headers = ['#', 'Tour No', 'Invoice No', 'Invoice Date', 'Transfer On',
                'Description', 'Guest / Group Name', 'Agent Ref',
-               'Amount', 'Curr.', 'Source File']
-    widths = [5, 15, 20, 13, 13, 45, 32, 20, 12, 8, 30]
+               'Amount', 'Curr.', 'Source File', 'Issues']
+    widths = [5, 15, 20, 13, 13, 45, 32, 20, 12, 8, 30, 45]
     ncols = len(headers)
     amt_col = headers.index('Amount') + 1
     amt_letter = get_column_letter(amt_col)
@@ -580,12 +621,14 @@ def build_excel(results, month_label=""):
         vals = [i, rec['tour_no'], rec['inv_no'], rec['date'],
                 rec['transfer_on'], rec.get('description', ''),
                 rec['guest_name'], rec['agent_ref'],
-                rec['amount'], rec['currency'], rec['filename']]
+                rec['amount'], rec['currency'], rec['filename'],
+                '; '.join(rec['issues'])]
         for col, val in enumerate(vals, 1):
             cell = ws.cell(row=row, column=col, value=val)
             cell.font = Font(name='Calibri', size=10)
             cell.border = bdr
-            if i % 2 == 0: cell.fill = alt_fill
+            if rec['issues']: cell.fill = issue_fill
+            elif i % 2 == 0: cell.fill = alt_fill
             if col == 1: cell.alignment = Alignment(horizontal='center')
             elif col == amt_col:
                 cell.alignment = Alignment(horizontal='right')
@@ -645,7 +688,6 @@ if uploaded:
 
     if st.button("⚡  Extract & Build Excel"):
         results = []
-        warnings = []
         log_lines = []
 
         with zipfile.ZipFile(io.BytesIO(uploaded.read())) as zf:
@@ -665,10 +707,7 @@ if uploaded:
                     rec = parse_invoice(text, os.path.basename(name), pdf_bytes)
                     results.append(rec)
 
-                    status = "✓"
-                    if not rec['guest_name'] or not rec['inv_no']:
-                        status = "⚠"
-                        warnings.append(name)
+                    status = "⚠" if record_issues(rec) else "✓"
 
                     log_lines.append(
                         f"{status} {os.path.basename(name):<35} {rec['inv_no']:<22} USD {rec['amount']:>8.2f}"
@@ -683,8 +722,10 @@ if uploaded:
             progress.progress(1.0, text="Done!")
 
             # Stats
+            add_issues(results)
+            flagged = [r for r in results if r['issues']]
             total_amt = sum(r['amount'] for r in results)
-            missing = len([r for r in results if not r['guest_name'] or not r['inv_no']])
+            missing = len(flagged)
 
             st.markdown(f"""
             <div class="stats-row">
@@ -703,15 +744,20 @@ if uploaded:
             </div>
             """, unsafe_allow_html=True)
 
-            if warnings:
+            if flagged:
+                from html import escape
+                items = ''.join(
+                    f'<li><b>{escape(r["filename"])}</b>: {escape("; ".join(r["issues"]))}</li>'
+                    for r in flagged)
                 st.markdown(
-                    f'<div class="warning-box">⚠️ {len(warnings)} invoice(s) may have incomplete data — '
-                    f'please review: {", ".join(os.path.basename(w) for w in warnings)}</div>',
+                    f'<div class="warning-box">⚠️ {len(flagged)} invoice(s) need review — '
+                    f'highlighted in yellow in the Excel file:<ul style="margin:0.5rem 0 0">'
+                    f'{items}</ul></div>',
                     unsafe_allow_html=True
                 )
             else:
                 st.markdown(
-                    '<div class="success-box">✅ All invoices extracted successfully — no missing fields.</div>',
+                    '<div class="success-box">✅ All invoices extracted successfully — no issues found.</div>',
                     unsafe_allow_html=True
                 )
 
